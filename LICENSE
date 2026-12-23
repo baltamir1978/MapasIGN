@@ -19,14 +19,3 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
-
---------------------------------------------------------------------------------
-
-All code here is original and MIT-licensed.
-
-Map data shown by this app is not part of the software: it comes from the WMTS
-services of the Instituto Geográfico Nacional de España (IGN) and is used under
-the Creative Commons Attribution 4.0 (CC-BY 4.0) licence. The attribution
-"© Instituto Geográfico Nacional de España" is shown on the map. See
-https://www.ign.es for the terms. If tiles from other sources (e.g. OpenStreetMap,
-ODbL) are added later, their attribution and terms will be honoured too.
