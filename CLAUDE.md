@@ -24,3 +24,6 @@ imprimir en A3/A4 los mapas del IGN. Empezada el 23-dic-2026. Repositorio públi
 
 - 0.1.0 (23-dic-2026): primera versión. Vista en pantalla virtual y PDF comprobados (A3, mural A4 2×2, Canarias).
   **Sin probar en un escritorio de verdad ni en una impresora.**
+- 0.1.1 (23-dic-2026): los PDF y la impresión de varias hojas podían cerrar la app (fallo de segmentación): cairo no
+  copia el JPEG incrustado y lo lee en `show_page`, cuando `dibujar` ya había soltado la imagen. Ahora `dibujar` la
+  devuelve y quien llama la guarda hasta entonces. Con prueba (mural de 6 hojas grandes).

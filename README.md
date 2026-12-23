@@ -33,7 +33,7 @@ En Debian 13 (o una distribución con GTK 4 y libadwaita 1.7 o posterior), con e
 [última versión](https://github.com/baltamir1978/MapasIGN/releases/latest):
 
 ```sh
-sudo apt install ./mapas-ign_0.1.0_all.deb
+sudo apt install ./mapas-ign_0.1.1_all.deb
 ```
 
 Sin instalar, desde el repositorio: `./mapas-ign` (hacen falta `python3-gi`, `python3-gi-cairo`, `python3-pil`,

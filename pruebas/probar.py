@@ -62,6 +62,14 @@ with tempfile.TemporaryDirectory() as d:
     hoja.a_pdf(d + "/x.pdf", H, ESTILOS["topo"], [j])
     assert os.path.getsize(d + "/x.pdf") > 5000
 
+# Mural de hojas grandes: si la imagen no vive hasta show_page, esto se cae (0.1.0)
+with tempfile.TemporaryDirectory() as d:
+    js = []
+    for i in range(6):
+        b = io.BytesIO(); Image.effect_noise((3300, 2200), 60 + i).convert("RGB").save(b, "JPEG"); js.append(b.getvalue())
+    hoja.a_pdf(d + "/m.pdf", hoja.Hoja(43.2, -4.8, 50000, "A4", True, 3, 2), ESTILOS["topo"], js)
+    assert os.path.getsize(d + "/m.pdf") > sum(map(len, js))
+
 assert buscar.coordenadas("43.2, -4.81") == (43.2, -4.81)
 assert abs(buscar.coordenadas("30T 353000 4784900")[0] - 43.2) < 0.1
 assert buscar.coordenadas("alonso cano 56") is None

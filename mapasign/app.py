@@ -389,7 +389,12 @@ class Ventana(Adw.ApplicationWindow):
             ps.set_paper_size(Gtk.PaperSize.new("iso_" + h.papel.lower()))
             ps.set_orientation(Gtk.PageOrientation.LANDSCAPE if h.apaisado else Gtk.PageOrientation.PORTRAIT)
             op.set_default_page_setup(ps)
-            op.connect("draw-page", lambda op, c, i: hoja.dibujar(c.get_cairo_context(), h, e, i, js[i]))
+            vivas = []                      # GTK llama a show_page después de draw-page: ver hoja.dibujar
+
+            def pagina(op, c, i):
+                vivas.append(hoja.dibujar(c.get_cairo_context(), h, e, i, js[i]))
+                del vivas[:-2]
+            op.connect("draw-page", pagina)
             try:
                 if op.run(Gtk.PrintOperationAction.PRINT_DIALOG, self) == Gtk.PrintOperationResult.APPLY:
                     self.aviso("Enviado a la impresora")

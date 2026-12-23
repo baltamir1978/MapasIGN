@@ -183,15 +183,18 @@ def _km(m):
 
 
 def dibujar(cr, hoja, estilo, indice, jpeg):
-    """Dibuja una página; cr en puntos, origen en la esquina del papel."""
+    """Dibuja una página; cr en puntos, origen en la esquina del papel. Devuelve la imagen: quien llama tiene
+    que guardarla hasta después de show_page, porque cairo no copia el JPEG incrustado y lo lee entonces (si se
+    libera antes, la app se cierra de golpe)."""
     w, h = hoja.mapa_mm
     rect = hoja.paginas()[indice]
     cr.save()
     cr.scale(PT, PT)
     # Mapa. Con el JPEG como dato MIME, el PDF lo lleva tal cual, sin recomprimir.
     im = Image.open(io.BytesIO(jpeg)).convert("RGBA")
-    datos = bytearray(im.tobytes("raw", "BGRa"))
-    sup = cairo.ImageSurface.create_for_data(datos, cairo.FORMAT_RGB24, *im.size)
+    sup = cairo.ImageSurface(cairo.FORMAT_RGB24, *im.size)
+    sup.get_data()[:] = im.tobytes("raw", "BGRa")
+    sup.mark_dirty()
     sup.set_mime_data(cairo.MIME_TYPE_JPEG, jpeg)
     cr.save()
     cr.rectangle(MARGEN, MARGEN, w, h)
@@ -280,6 +283,7 @@ def dibujar(cr, hoja, estilo, indice, jpeg):
     cr.fill()
     _texto(cr, nx, y + 11.5, "N", 3, True, ancla=0.5)
     cr.restore()
+    return sup
 
 
 def a_pdf(ruta, hoja, estilo, jpegs):
@@ -288,6 +292,7 @@ def a_pdf(ruta, hoja, estilo, jpegs):
     s.set_metadata(cairo.PDF_METADATA_TITLE, hoja.titulo or f"{estilo.titulo} 1:{miles(hoja.escala)}")
     cr = cairo.Context(s)
     for i, j in enumerate(jpegs):
-        dibujar(cr, hoja, estilo, i, j)
+        viva = dibujar(cr, hoja, estilo, i, j)
         cr.show_page()
+        del viva
     s.finish()
