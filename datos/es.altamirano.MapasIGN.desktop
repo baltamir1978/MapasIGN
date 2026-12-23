@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Mapas IGN
+Comment=Ver, guardar e imprimir a escala los mapas del IGN
+Exec=mapas-ign
+Icon=es.altamirano.MapasIGN
+Categories=Education;Geography;
+Keywords=mapa;topográfico;IGN;imprimir;UTM;
+StartupNotify=true
