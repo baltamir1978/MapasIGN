@@ -1,7 +1,10 @@
 """Pruebas sin red ni pantalla: python3 pruebas/probar.py"""
-import io, math, os, sys, tempfile, threading
+import io, math, os, re, sys, tempfile, threading
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")      # el PDF necesita las letras de Qt, no una pantalla
 from PIL import Image
+from PyQt6.QtGui import QGuiApplication
+app = QGuiApplication([])
 from mapasign import almacen, buscar, geo, hoja
 from mapasign.capas import CAPAS, ESTILOS, TOPO
 
@@ -62,13 +65,16 @@ with tempfile.TemporaryDirectory() as d:
     hoja.a_pdf(d + "/x.pdf", H, ESTILOS["topo"], [j])
     assert os.path.getsize(d + "/x.pdf") > 5000
 
-# Mural de hojas grandes: si la imagen no vive hasta show_page, esto se cae (0.1.0)
+# Mural de hojas grandes (con cairo, en la 0.1.0, esto cerraba la app): una página por hoja
 with tempfile.TemporaryDirectory() as d:
     js = []
     for i in range(6):
         b = io.BytesIO(); Image.effect_noise((3300, 2200), 60 + i).convert("RGB").save(b, "JPEG"); js.append(b.getvalue())
     hoja.a_pdf(d + "/m.pdf", hoja.Hoja(43.2, -4.8, 50000, "A4", True, 3, 2), ESTILOS["topo"], js)
-    assert os.path.getsize(d + "/m.pdf") > sum(map(len, js))
+    with open(d + "/m.pdf", "rb") as f:
+        pdf = f.read()
+    assert len(re.findall(rb"/Type\s*/Page\b", pdf)) == 6
+    assert len(pdf) > sum(map(len, js)) / 2
 
 assert buscar.coordenadas("43.2, -4.81") == (43.2, -4.81)
 assert abs(buscar.coordenadas("30T 353000 4784900")[0] - 43.2) < 0.1

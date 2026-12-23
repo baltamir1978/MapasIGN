@@ -29,15 +29,15 @@ Una hoja A3 a 1:25.000:
 
 ## Instalar
 
-En Debian 13 (o una distribución con GTK 4 y libadwaita 1.7 o posterior), con el `.deb` de la
+En Debian 13 (o una distribución con Qt 6 y PyQt6), con el `.deb` de la
 [última versión](https://github.com/baltamir1978/MapasIGN/releases/latest):
 
 ```sh
-sudo apt install ./mapas-ign_0.1.1_all.deb
+sudo apt install ./mapas-ign_0.2.0_all.deb
 ```
 
-Sin instalar, desde el repositorio: `./mapas-ign` (hacen falta `python3-gi`, `python3-gi-cairo`, `python3-pil`,
-`python3-requests`, `gir1.2-gtk-4.0` y `gir1.2-adw-1`).
+Sin instalar, desde el repositorio: `./mapas-ign` (hacen falta `python3-pyqt6` y `python3-pil`). En KDE Plasma
+suelen estar ya instalados.
 
 ## Consejos
 
@@ -59,5 +59,5 @@ oficial del IGN.
 
 ---
 
-*Linux desktop app (GTK 4, Python) to view, save offline and print to scale (A4/A3, multi-sheet murals, UTM grid) the
+*Linux desktop app (Qt 6, Python) to view, save offline and print to scale (A4/A3, multi-sheet murals, UTM grid) the
 maps of Spain's National Geographic Institute. Spain only; interface in Spanish.*

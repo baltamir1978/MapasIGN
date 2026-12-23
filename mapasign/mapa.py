@@ -1,33 +1,30 @@
-"""El mapa en pantalla: un widget propio (GtkSnapshot) que pinta las teselas del almacén y, encima, la hoja
+"""El mapa en pantalla: un widget propio (QPainter) que pinta las teselas del almacén y, encima, la hoja
 que se va a imprimir o las zonas guardadas."""
 import collections
 import concurrent.futures as cf
 import math
+import time
 
-import gi
-gi.require_version("Gtk", "4.0")
-from gi.repository import Gdk, GLib, GObject, Graphene, Gsk, Gtk
+from PyQt6.QtCore import QEvent, QPointF, QRectF, Qt, pyqtSignal
+from PyQt6.QtGui import QColor, QFont, QImage, QPainter, QPainterPath, QPen, QPixmap
+from PyQt6.QtWidgets import QWidget
 
 from . import geo
 from .capas import ESTILOS
 
 
-def rgba(s):
-    c = Gdk.RGBA()
-    c.parse(s)
-    return c
-
-
-def rect(x, y, w, h):
-    return Graphene.Rect().init(x, y, w, h)
-
-
-class Mapa(Gtk.Widget):
-    __gsignals__ = {"movido": (GObject.SignalFlags.RUN_LAST, None, ()),
-                    "cursor": (GObject.SignalFlags.RUN_LAST, None, (float, float))}
+class Mapa(QWidget):
+    movido = pyqtSignal()
+    cursor = pyqtSignal(float, float)
+    _llegada = pyqtSignal(object, object, bool)   # desde los hilos de las teselas al de la ventana
 
     def __init__(self, almacen):
-        super().__init__(hexpand=True, vexpand=True, focusable=True, overflow=Gtk.Overflow.HIDDEN)
+        super().__init__()
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.setMouseTracking(True)
+        self.setCursor(Qt.CursorShape.OpenHandCursor)
+        self.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent)
+        self.setMinimumSize(200, 200)
         self.almacen = almacen
         self.estilo = ESTILOS["topo"]
         self.x, self.y = geo.a_mundo(43.2, -4.81)
@@ -42,28 +39,8 @@ class Mapa(Gtk.Widget):
         self.quiero = set()
         self.ex = cf.ThreadPoolExecutor(6)
         self.raton = (0, 0)
-        self.set_cursor(Gdk.Cursor.new_from_name("grab"))
-
-        g = Gtk.GestureDrag()
-        g.connect("drag-begin", self._coge)
-        g.connect("drag-update", self._arrastra)
-        self.add_controller(g)
-        s = Gtk.EventControllerScroll(flags=Gtk.EventControllerScrollFlags.VERTICAL)
-        s.connect("scroll", self._rueda)
-        self.add_controller(s)
-        z = Gtk.GestureZoom()
-        z.connect("begin", lambda *a: setattr(self, "z0", self.zoom))
-        z.connect("scale-changed", lambda g, e: self.poner_zoom(self.z0 + math.log2(max(e, 0.01)), self.raton))
-        self.add_controller(z)
-        m = Gtk.EventControllerMotion()
-        m.connect("motion", self._mueve)
-        self.add_controller(m)
-        c = Gtk.GestureClick()
-        c.connect("pressed", self._clic)
-        self.add_controller(c)
-        k = Gtk.EventControllerKey()
-        k.connect("key-pressed", self._tecla)
-        self.add_controller(k)
+        self.c0 = None
+        self._llegada.connect(self._llega)
 
     # --- geometría ---
     @property
@@ -71,17 +48,17 @@ class Mapa(Gtk.Widget):
         return 256 * 2 ** self.zoom
 
     def a_pantalla(self, wx, wy):
-        return (wx - self.x) * self.esc + self.get_width() / 2, (wy - self.y) * self.esc + self.get_height() / 2
+        return (wx - self.x) * self.esc + self.width() / 2, (wy - self.y) * self.esc + self.height() / 2
 
     def de_pantalla(self, px, py):
-        return self.x + (px - self.get_width() / 2) / self.esc, self.y + (py - self.get_height() / 2) / self.esc
+        return self.x + (px - self.width() / 2) / self.esc, self.y + (py - self.height() / 2) / self.esc
 
     def centro(self):
         return geo.de_mundo(self.x, self.y)
 
     def caja(self):
         lat1, lon0 = geo.de_mundo(*self.de_pantalla(0, 0))
-        lat0, lon1 = geo.de_mundo(*self.de_pantalla(self.get_width(), self.get_height()))
+        lat0, lon1 = geo.de_mundo(*self.de_pantalla(self.width(), self.height()))
         return lat0, lon0, lat1, lon1
 
     def ir(self, lat, lon, zoom=None):
@@ -92,17 +69,17 @@ class Mapa(Gtk.Widget):
 
     def encuadrar(self, x0, y0, x1, y1):
         """Rectángulo en mundo."""
-        w, h = max(self.get_width(), 200), max(self.get_height(), 200)
+        w, h = max(self.width(), 200), max(self.height(), 200)
         self.x, self.y = (x0 + x1) / 2, (y0 + y1) / 2
         self.zoom = max(5, min(self.estilo.zmax + 1, math.log2(min(w / (x1 - x0), h / (y1 - y0)) * 0.92 / 256)))
         self._cambia()
 
     def poner_zoom(self, z, ancla=None):
-        ax, ay = ancla or (self.get_width() / 2, self.get_height() / 2)
+        ax, ay = ancla or (self.width() / 2, self.height() / 2)
         wx, wy = self.de_pantalla(ax, ay)
         self.zoom = max(5, min(self.estilo.zmax + 1, z))
-        self.x = wx - (ax - self.get_width() / 2) / self.esc
-        self.y = wy - (ay - self.get_height() / 2) / self.esc
+        self.x = wx - (ax - self.width() / 2) / self.esc
+        self.y = wy - (ay - self.height() / 2) / self.esc
         self._cambia()
 
     def poner_estilo(self, clave):
@@ -111,44 +88,62 @@ class Mapa(Gtk.Widget):
 
     def _cambia(self):
         self.x, self.y = min(1, max(0, self.x)), min(1, max(0, self.y))
-        self.queue_draw()
-        self.emit("movido")
+        self.update()
+        self.movido.emit()
 
-    # --- gestos ---
-    def _coge(self, g, x, y):
-        self.grab_focus()
-        self.c0 = (self.x, self.y)
+    # --- ratón, rueda, panel táctil y teclado ---
+    def mousePressEvent(self, e):
+        if e.button() == Qt.MouseButton.LeftButton:
+            self.setFocus()
+            self.c0 = (e.position().x(), e.position().y(), self.x, self.y)
+            self.setCursor(Qt.CursorShape.ClosedHandCursor)
 
-    def _arrastra(self, g, dx, dy):
-        self.x, self.y = self.c0[0] - dx / self.esc, self.c0[1] - dy / self.esc
-        self._cambia()
+    def mouseMoveEvent(self, e):
+        p = e.position()
+        self.raton = (p.x(), p.y())
+        if self.c0 and e.buttons() & Qt.MouseButton.LeftButton:
+            px, py, x, y = self.c0
+            self.x, self.y = x - (p.x() - px) / self.esc, y - (p.y() - py) / self.esc
+            self._cambia()
+        self.cursor.emit(*geo.de_mundo(*self.de_pantalla(p.x(), p.y())))
 
-    def _rueda(self, c, dx, dy):
-        fino = c.get_unit() == Gdk.ScrollUnit.SURFACE
-        self.poner_zoom(self.zoom - dy * (0.01 if fino else 0.5), self.raton)
-        return True
+    def mouseReleaseEvent(self, e):
+        self.c0 = None
+        self.setCursor(Qt.CursorShape.OpenHandCursor)
 
-    def _mueve(self, c, x, y):
-        self.raton = (x, y)
-        self.emit("cursor", *geo.de_mundo(*self.de_pantalla(x, y)))
+    def mouseDoubleClickEvent(self, e):
+        if e.button() == Qt.MouseButton.LeftButton:
+            self.poner_zoom(self.zoom + 1, (e.position().x(), e.position().y()))
 
-    def _clic(self, g, n, x, y):
-        if n == 2:
-            self.poner_zoom(self.zoom + 1, (x, y))
+    def wheelEvent(self, e):
+        p = e.position()
+        if not e.pixelDelta().isNull():          # panel táctil: poco a poco
+            dz = e.pixelDelta().y() * 0.01
+        else:                                    # rueda: medio nivel por golpe
+            dz = e.angleDelta().y() / 120 * 0.5
+        self.poner_zoom(self.zoom + dz, (p.x(), p.y()))
+        e.accept()
 
-    def _tecla(self, c, k, cod, mods):
+    def event(self, e):
+        if e.type() == QEvent.Type.NativeGesture and e.gestureType() == Qt.NativeGestureType.ZoomNativeGesture:
+            p = e.position()
+            self.poner_zoom(self.zoom + math.log2(max(0.01, 1 + e.value())), (p.x(), p.y()))
+            return True
+        return super().event(e)
+
+    def keyPressEvent(self, e):
+        k = e.key()
         d = 80 / self.esc
-        if k in (Gdk.KEY_plus, Gdk.KEY_KP_Add, Gdk.KEY_equal):
+        if k in (Qt.Key.Key_Plus, Qt.Key.Key_Equal):
             self.poner_zoom(self.zoom + 0.5)
-        elif k in (Gdk.KEY_minus, Gdk.KEY_KP_Subtract):
+        elif k == Qt.Key.Key_Minus:
             self.poner_zoom(self.zoom - 0.5)
-        elif k in (Gdk.KEY_Left, Gdk.KEY_Right, Gdk.KEY_Up, Gdk.KEY_Down):
-            self.x += {Gdk.KEY_Left: -d, Gdk.KEY_Right: d}.get(k, 0)
-            self.y += {Gdk.KEY_Up: -d, Gdk.KEY_Down: d}.get(k, 0)
+        elif k in (Qt.Key.Key_Left, Qt.Key.Key_Right, Qt.Key.Key_Up, Qt.Key.Key_Down):
+            self.x += {Qt.Key.Key_Left: -d, Qt.Key.Key_Right: d}.get(k, 0)
+            self.y += {Qt.Key.Key_Up: -d, Qt.Key.Key_Down: d}.get(k, 0)
             self._cambia()
         else:
-            return False
-        return True
+            super().keyPressEvent(e)
 
     # --- teselas ---
     def _textura(self, t):
@@ -159,64 +154,64 @@ class Mapa(Gtk.Widget):
 
     def _pide(self, t):
         self.quiero.add(t)
-        if t in self.pedidas or self.fallidas.get(t, 0) > GLib.get_monotonic_time():
+        if t in self.pedidas or self.fallidas.get(t, 0) > time.monotonic():
             return
         self.pedidas[t] = True
         self.ex.submit(self._trae, t)
 
     def _trae(self, t):
-        tex = None
+        im = None
         vista = t in self.quiero             # si ya no está en pantalla, ni se pide
         if vista:
             try:
                 d = self.almacen.tesela(*t, red=self.red)
                 if d:
-                    tex = Gdk.Texture.new_from_bytes(GLib.Bytes.new(d))
+                    im = QImage.fromData(d)  # QImage se puede hacer fuera del hilo de la ventana; QPixmap no
+                    if im.isNull():
+                        im = None
             except Exception as e:           # una tesela rota no puede parar el hilo
                 print("tesela", t[0].clave, *t[1:], e)
-        GLib.idle_add(self._llega, t, tex, vista)
+        try:
+            self._llegada.emit(t, im, vista)
+        except RuntimeError:                 # la ventana ya se ha cerrado
+            pass
 
-    def _llega(self, t, tex, vista):
+    def _llega(self, t, im, vista):
         self.pedidas.pop(t, None)
-        if tex:
-            self.texturas[t] = tex
+        if im is not None:
+            self.texturas[t] = QPixmap.fromImage(im)
             while len(self.texturas) > 700:
                 self.texturas.popitem(last=False)
         elif vista:
-            self.fallidas[t] = GLib.get_monotonic_time() + 15_000_000
-        self.queue_draw()
-        return False
+            self.fallidas[t] = time.monotonic() + 15
+        self.update()
 
     def reintentar(self):
         self.fallidas.clear()
-        self.queue_draw()
+        self.update()
 
-    def do_snapshot(self, sn):
-        w, h = self.get_width(), self.get_height()
-        if not w or not h:
-            return
-        sn.append_color(rgba("#e8e6e1"), rect(0, 0, w, h))
+    def paintEvent(self, e):
+        w, h = self.width(), self.height()
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+        p.fillRect(0, 0, w, h, QColor("#e8e6e1"))
         self.quiero = set()
         for c in self.estilo.capas:
-            self._capa(sn, c, w, h)
-        cr = None
-        if self.hoja or self.zonas or self.marca:
-            cr = sn.append_cairo(rect(0, 0, w, h))
+            self._capa(p, c, w, h)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
         if self.zonas:
-            self._zonas(cr)
+            self._zonas(p)
         if self.hoja:
-            self._hoja(cr, w, h)
+            self._hoja(p, w, h)
         if self.marca:
             x, y = self.a_pantalla(*geo.a_mundo(*self.marca[:2]))
-            cr.arc(x, y, 7, 0, 7)
-            cr.set_source_rgb(0.85, 0.1, 0.1)
-            cr.fill_preserve()
-            cr.set_source_rgb(1, 1, 1)
-            cr.set_line_width(2.5)
-            cr.stroke()
+            p.setPen(QPen(QColor("white"), 2.5))
+            p.setBrush(QColor(217, 26, 26))
+            p.drawEllipse(QPointF(x, y), 7, 7)
+        p.end()
 
-    def _capa(self, sn, c, w, h):
-        z = max(5, min(c.zmax, round(self.zoom + math.log2(max(1, self.get_scale_factor())))))
+    def _capa(self, p, c, w, h):
+        z = max(5, min(c.zmax, round(self.zoom + math.log2(max(1, self.devicePixelRatioF())))))
         n = 2 ** z
         x0, y0 = self.de_pantalla(0, 0)
         x1, y1 = self.de_pantalla(w, h)
@@ -228,55 +223,46 @@ class Mapa(Gtk.Widget):
                 t = (c, z, x, y)
                 tex = self._textura(t)
                 if tex:
-                    sn.append_scaled_texture(tex, Gsk.ScalingFilter.LINEAR, rect(a, b, a2 - a, b2 - b))
+                    p.drawPixmap(QRectF(a, b, a2 - a, b2 - b), tex, QRectF(tex.rect()))
                     continue
                 self._pide(t)
                 for k in range(1, 6):        # mientras llega (o sin red), la de un nivel más lejano
-                    p = self._textura((c, z - k, x >> k, y >> k))
-                    if p is None and k <= 4 and t in self.fallidas and z - k >= 5:
+                    q = self._textura((c, z - k, x >> k, y >> k))
+                    if q is None and k <= 4 and t in self.fallidas and z - k >= 5:
                         self._pide((c, z - k, x >> k, y >> k))
-                    if p:
+                    if q:
                         f = 1 << k
-                        T, U = a2 - a, b2 - b
-                        sn.push_clip(rect(a, b, T, U))
-                        sn.append_scaled_texture(p, Gsk.ScalingFilter.LINEAR,
-                                                 rect(a - (x % f) * T, b - (y % f) * U, T * f, U * f))
-                        sn.pop()
+                        l = q.width() / f
+                        p.drawPixmap(QRectF(a, b, a2 - a, b2 - b), q, QRectF((x % f) * l, (y % f) * l, l, l))
                         break
 
-    def _zonas(self, cr):
+    def _zonas(self, p):
+        f = QFont(self.font())
+        f.setPixelSize(13)
+        azul = QColor(26, 102, 217)
         for caja, nombre in self.zonas:
             x0, y0 = self.a_pantalla(*geo.a_mundo(caja[2], caja[1]))
             x1, y1 = self.a_pantalla(*geo.a_mundo(caja[0], caja[3]))
-            cr.rectangle(x0, y0, x1 - x0, y1 - y0)
-            cr.set_source_rgba(0.1, 0.4, 0.85, 0.08)
-            cr.fill_preserve()
-            cr.set_source_rgb(0.1, 0.4, 0.85)
-            cr.set_line_width(2)
-            cr.stroke()
-            cr.set_font_size(13)
-            cr.move_to(x0 + 6, y0 + 17)
-            cr.text_path(nombre)
-            cr.set_source_rgb(1, 1, 1)
-            cr.set_line_width(4)
-            cr.stroke()
-            cr.set_source_rgb(0.1, 0.4, 0.85)
-            cr.move_to(x0 + 6, y0 + 17)
-            cr.show_text(nombre)
+            p.setPen(QPen(azul, 2))
+            p.setBrush(QColor(26, 102, 217, 20))
+            p.drawRect(QRectF(x0, y0, x1 - x0, y1 - y0))
+            t = QPainterPath()
+            t.addText(x0 + 6, y0 + 17, f, nombre)
+            p.strokePath(t, QPen(QColor("white"), 4, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+            p.fillPath(t, azul)
 
-    def _hoja(self, cr, w, h):
+    def _hoja(self, p, w, h):
         H = self.hoja
         H.lat, H.lon = self.centro()
-        ps = [(*self.a_pantalla(p[0], p[1]), *self.a_pantalla(p[2], p[3])) for p in H.paginas()]
+        ps = [(*self.a_pantalla(q[0], q[1]), *self.a_pantalla(q[2], q[3])) for q in H.paginas()]
         x0, y0 = ps[0][:2]
         x1, y1 = ps[-1][2:]
-        cr.set_fill_rule(1)
-        cr.rectangle(0, 0, w, h)
-        cr.rectangle(x0, y0, x1 - x0, y1 - y0)
-        cr.set_source_rgba(0, 0, 0, 0.35)
-        cr.fill()
-        for i, p in enumerate(ps):
-            cr.rectangle(p[0], p[1], p[2] - p[0], p[3] - p[1])
-            cr.set_source_rgb(0.85, 0.1, 0.1)
-            cr.set_line_width(2 if len(ps) == 1 else 1.5)
-            cr.stroke()
+        fuera = QPainterPath()
+        fuera.setFillRule(Qt.FillRule.OddEvenFill)
+        fuera.addRect(QRectF(0, 0, w, h))
+        fuera.addRect(QRectF(x0, y0, x1 - x0, y1 - y0))
+        p.fillPath(fuera, QColor(0, 0, 0, 89))
+        p.setPen(QPen(QColor(217, 26, 26), 2 if len(ps) == 1 else 1.5))
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        for q in ps:
+            p.drawRect(QRectF(q[0], q[1], q[2] - q[0], q[3] - q[1]))

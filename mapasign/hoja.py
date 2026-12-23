@@ -1,12 +1,14 @@
-"""La hoja impresa: qué trozo de terreno cabe en el papel a una escala y cómo se dibuja (cairo, en mm)."""
+"""La hoja impresa: qué trozo de terreno cabe en el papel a una escala y cómo se dibuja (QPainter, en mm)."""
 import concurrent.futures as cf
 import datetime
 import io
 import math
 from dataclasses import dataclass
 
-import cairo
 from PIL import Image
+from PyQt6.QtCore import QMarginsF, QPointF, QRectF, Qt
+from PyQt6.QtGui import (QBrush, QColor, QFont, QFontMetricsF, QImage, QPageLayout, QPageSize, QPainter,
+                         QPainterPath, QPdfWriter, QPen, QPolygonF)
 
 from . import geo
 from .capas import ATRIBUCION, TOPO
@@ -18,7 +20,7 @@ CUADRICULA = {5000: 200, 10000: 500, 15000: 500, 25000: 1000, 50000: 1000, 10000
 MARGEN = 7.0
 PIE = 13.0
 SOLAPE = 10.0
-PT = 72 / 25.4
+FUENTE = 100.0                  # la letra se pinta a este tamaño y se escala: así no depende de los ppp
 
 
 def miles(n):
@@ -138,28 +140,40 @@ def imagen(almacen, estilo, hoja, rect, avance=None, cancelar=None):
     return b.getvalue(), faltan
 
 
-def _texto(cr, x, y, s, tam, negrita=False, ancla=0.0, halo=False):
-    cr.select_font_face("Sans", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD if negrita else cairo.FONT_WEIGHT_NORMAL)
-    cr.set_font_size(tam)
-    x -= cr.text_extents(s).x_advance * ancla
+def _fuente(negrita):
+    f = QFont("Sans")
+    f.setPixelSize(int(FUENTE))
+    f.setBold(negrita)
+    f.setHintingPreference(QFont.HintingPreference.PreferNoHinting)
+    return f
+
+
+def _ancho(s, tam, negrita=False):
+    return QFontMetricsF(_fuente(negrita)).horizontalAdvance(s) * tam / FUENTE
+
+
+def _texto(p, x, y, s, tam, negrita=False, ancla=0.0, halo=False):
+    """Texto con la línea base en (x, y) mm y tam mm de cuerpo, como lo hacía cairo."""
+    x -= _ancho(s, tam, negrita) * ancla
+    p.save()
+    p.translate(x, y)
+    p.scale(tam / FUENTE, tam / FUENTE)
     if halo:
-        cr.move_to(x, y)
-        cr.text_path(s)
-        cr.set_source_rgb(1, 1, 1)
-        cr.set_line_width(tam * 0.35)
-        cr.set_line_join(cairo.LINE_JOIN_ROUND)
-        cr.stroke()
-    cr.set_source_rgb(0, 0, 0)
-    cr.move_to(x, y)
-    cr.show_text(s)
+        c = QPainterPath()
+        c.addText(0, 0, _fuente(negrita), s)
+        pen = QPen(QColor("white"), FUENTE * 0.35)
+        pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+        p.strokePath(c, pen)
+    p.setFont(_fuente(negrita))
+    p.setPen(QColor("black"))
+    p.drawText(QPointF(0, 0), s)
+    p.restore()
 
 
-def _corta(cr, s, tam, ancho):
-    cr.select_font_face("Sans", cairo.FONT_SLANT_NORMAL, cairo.FONT_WEIGHT_BOLD)
-    cr.set_font_size(tam)
-    if cr.text_extents(s).x_advance <= ancho:
+def _corta(s, tam, ancho):
+    if _ancho(s, tam, True) <= ancho:
         return s
-    while s and cr.text_extents(s + "…").x_advance > ancho:
+    while s and _ancho(s + "…", tam, True) > ancho:
         s = s[:-1]
     return s + "…"
 
@@ -182,45 +196,36 @@ def _km(m):
     return str(m // 1000) if m % 1000 == 0 else f"{m / 1000:.1f}".replace(".", ",")
 
 
-def dibujar(cr, hoja, estilo, indice, jpeg):
-    """Dibuja una página; cr en puntos, origen en la esquina del papel. Devuelve la imagen: quien llama tiene
-    que guardarla hasta después de show_page, porque cairo no copia el JPEG incrustado y lo lee entonces (si se
-    libera antes, la app se cierra de golpe)."""
+def _pen(color, ancho):
+    pen = QPen(color, ancho)
+    pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+    return pen
+
+
+def dibujar(p, hoja, estilo, indice, jpeg, k):
+    """Dibuja una página. p tiene el origen en la esquina del papel y k píxeles del aparato por mm."""
     w, h = hoja.mapa_mm
     rect = hoja.paginas()[indice]
-    cr.save()
-    cr.scale(PT, PT)
-    # Mapa. Con el JPEG como dato MIME, el PDF lo lleva tal cual, sin recomprimir.
-    im = Image.open(io.BytesIO(jpeg)).convert("RGBA")
-    sup = cairo.ImageSurface(cairo.FORMAT_RGB24, *im.size)
-    sup.get_data()[:] = im.tobytes("raw", "BGRa")
-    sup.mark_dirty()
-    sup.set_mime_data(cairo.MIME_TYPE_JPEG, jpeg)
-    cr.save()
-    cr.rectangle(MARGEN, MARGEN, w, h)
-    cr.clip()
-    cr.translate(MARGEN, MARGEN)
-    cr.scale(w / im.width, h / im.height)
-    cr.set_source_surface(sup, 0, 0)
-    cr.get_source().set_filter(cairo.FILTER_GOOD)
-    cr.paint()
-    cr.restore()
+    p.save()
+    p.scale(k, k)
+    p.setRenderHints(QPainter.RenderHint.Antialiasing | QPainter.RenderHint.SmoothPixmapTransform
+                     | QPainter.RenderHint.TextAntialiasing)
+    im = QImage.fromData(jpeg, "JPEG")
+    p.save()
+    p.setClipRect(QRectF(MARGEN, MARGEN, w, h))
+    p.drawImage(QRectF(MARGEN, MARGEN, w, h), im)
+    p.restore()
 
     if hoja.cuadricula:
-        cr.save()
-        cr.rectangle(MARGEN, MARGEN, w, h)
-        cr.clip()
-        mm = lambda p: (MARGEN + (p[0] - rect[0]) / (rect[2] - rect[0]) * w, MARGEN + (p[1] - rect[1]) / (rect[3] - rect[1]) * h)
+        p.save()
+        p.setClipRect(QRectF(MARGEN, MARGEN, w, h))
+        mm = lambda q: (MARGEN + (q[0] - rect[0]) / (rect[2] - rect[0]) * w, MARGEN + (q[1] - rect[1]) / (rect[3] - rect[1]) * h)
+        foto = estilo.clave in ("pnoa", "hibrido")
+        p.setPen(_pen(QColor(255, 255, 255, 191) if foto else QColor(26, 51, 153, 153), 0.15))
         rotulos = []
         for vertical, v, pts in lineas_utm(hoja, rect):
-            pts = [mm(p) for p in pts]
-            cr.move_to(*pts[0])
-            for p in pts[1:]:
-                cr.line_to(*p)
-            foto = estilo.clave in ("pnoa", "hibrido")
-            cr.set_source_rgba(*((1, 1, 1, 0.75) if foto else (0.1, 0.2, 0.6, 0.6)))
-            cr.set_line_width(0.15)
-            cr.stroke()
+            pts = [mm(q) for q in pts]
+            p.drawPolyline(QPolygonF([QPointF(*q) for q in pts]))
             eje, otro = (1, 0) if vertical else (0, 1)
             for borde, dentro in ((MARGEN, 3.2 if vertical else 1), (MARGEN + (h if vertical else w), -1.2 if vertical else -1)):
                 for a, b in zip(pts, pts[1:]):
@@ -231,68 +236,79 @@ def dibujar(cr, hoja, estilo, indice, jpeg):
                         break
         for x, y, s, ancla in rotulos:
             if MARGEN + 4 < y < MARGEN + h - 4 or ancla == 0.5 and MARGEN + 9 < x < MARGEN + w - 9:
-                _texto(cr, x, y, s, 2.6, True, ancla, halo=True)
-        cr.restore()
+                _texto(p, x, y, s, 2.6, True, ancla, halo=True)
+        p.restore()
 
-    cr.set_source_rgb(0, 0, 0)
-    cr.set_line_width(0.3)
-    cr.rectangle(MARGEN, MARGEN, w, h)
-    cr.stroke()
+    p.setPen(_pen(QColor("black"), 0.3))
+    p.setBrush(Qt.BrushStyle.NoBrush)
+    p.drawRect(QRectF(MARGEN, MARGEN, w, h))
 
     # Pie: título y escala a la izquierda; barra de escala; datos a la derecha.
     y = MARGEN + h
     n = hoja.columnas * hoja.filas
     pagina = f"  ·  Hoja {indice // hoja.columnas + 1}-{indice % hoja.columnas + 1} (fila-columna) de {hoja.filas}×{hoja.columnas}" if n > 1 else ""
     titulo = hoja.titulo.strip() or estilo.titulo
-    _texto(cr, MARGEN, y + 5, _corta(cr, titulo, 3.8, w * 0.4), 3.8, True)
-    _texto(cr, MARGEN, y + 9, f"Escala 1:{miles(hoja.escala)}{pagina}", 2.6)
-    _texto(cr, MARGEN, y + 12.3, ATRIBUCION, 1.9)
+    _texto(p, MARGEN, y + 5, _corta(titulo, 3.8, w * 0.4), 3.8, True)
+    _texto(p, MARGEN, y + 9, f"Escala 1:{miles(hoja.escala)}{pagina}", 2.6)
+    _texto(p, MARGEN, y + 12.3, ATRIBUCION, 1.9)
 
-    paso = max(p for p in (50, 100, 200, 500, 1000, 2000, 5000, 10000, 20000, 50000) if p * 3000 / hoja.escala <= w * 0.24)
+    paso = max(q for q in (50, 100, 200, 500, 1000, 2000, 5000, 10000, 20000, 50000) if q * 3000 / hoja.escala <= w * 0.24)
     t = paso * 1000 / hoja.escala
     bx, by = MARGEN + w * 0.43, y + 5
+    p.setPen(_pen(QColor("black"), 0.15))
     for i in range(3):
-        cr.rectangle(bx + i * t, by, t, 1.3)
-        cr.set_source_rgb(*((0, 0, 0) if i % 2 == 0 else (1, 1, 1)))
-        cr.fill_preserve()
-        cr.set_source_rgb(0, 0, 0)
-        cr.set_line_width(0.15)
-        cr.stroke()
+        p.setBrush(QBrush(QColor("black" if i % 2 == 0 else "white")))
+        p.drawRect(QRectF(bx + i * t, by, t, 1.3))
     for i in range(4):
         v = i * paso
         s = (f"{v} m" if i == 3 else str(v)) if paso < 1000 else (f"{v // 1000} km" if i == 3 else str(v // 1000))
-        _texto(cr, bx + i * t, by - 0.8, s, 2.2, ancla=0.5)
+        _texto(p, bx + i * t, by - 0.8, s, 2.2, ancla=0.5)
 
     clat, clon = geo.de_mundo((rect[0] + rect[2]) / 2, (rect[1] + rect[3]) / 2)
     huso, e, no = geo.a_utm(clat, clon, geo.huso_de(hoja.lon))
     dato = "REGCAN95" if huso <= 28 else "ETRS89"
     der = MARGEN + w - 7
-    _texto(cr, der, y + 3.6, f"Centro {clat:.5f}, {clon:.5f}", 2.1, ancla=1)
-    _texto(cr, der, y + 6.5, f"UTM {huso}N  {e:.0f}  {no:.0f}  ({dato} ≈ WGS84)", 2.1, ancla=1)
+    _texto(p, der, y + 3.6, f"Centro {clat:.5f}, {clon:.5f}", 2.1, ancla=1)
+    _texto(p, der, y + 6.5, f"UTM {huso}N  {e:.0f}  {no:.0f}  ({dato} ≈ WGS84)", 2.1, ancla=1)
     if hoja.cuadricula:
-        p = CUADRICULA.get(hoja.escala, 1000)
-        _texto(cr, der, y + 9.4, f"Cuadrícula UTM cada {f'{p // 1000} km' if p >= 1000 else f'{p} m'} (rótulos en km)", 2.1, ancla=1)
-    _texto(cr, der, y + 12.3, datetime.date.today().strftime("Impreso el %d-%m-%Y"), 2.1, ancla=1)
+        c = CUADRICULA.get(hoja.escala, 1000)
+        _texto(p, der, y + 9.4, f"Cuadrícula UTM cada {f'{c // 1000} km' if c >= 1000 else f'{c} m'} (rótulos en km)", 2.1, ancla=1)
+    _texto(p, der, y + 12.3, datetime.date.today().strftime("Impreso el %d-%m-%Y"), 2.1, ancla=1)
 
     nx = MARGEN + w - 2.5
-    cr.move_to(nx, y + 2)
-    cr.line_to(nx + 1.8, y + 8)
-    cr.line_to(nx, y + 6.8)
-    cr.line_to(nx - 1.8, y + 8)
-    cr.close_path()
-    cr.fill()
-    _texto(cr, nx, y + 11.5, "N", 3, True, ancla=0.5)
-    cr.restore()
-    return sup
+    p.setPen(Qt.PenStyle.NoPen)
+    p.setBrush(QBrush(QColor("black")))
+    p.drawPolygon(QPolygonF([QPointF(nx, y + 2), QPointF(nx + 1.8, y + 8), QPointF(nx, y + 6.8), QPointF(nx - 1.8, y + 8)]))
+    _texto(p, nx, y + 11.5, "N", 3, True, ancla=0.5)
+    p.restore()
+
+
+def disposicion(hoja):
+    """Papel sin márgenes: las medidas de la hoja son desde el borde del papel."""
+    return QPageLayout(QPageSize(QPageSize.PageSizeId.A3 if hoja.papel == "A3" else QPageSize.PageSizeId.A4),
+                       QPageLayout.Orientation.Landscape if hoja.apaisado else QPageLayout.Orientation.Portrait,
+                       QMarginsF(0, 0, 0, 0), QPageLayout.Unit.Millimeter)
+
+
+def pintar(aparato, p, hoja, estilo, jpegs, nueva):
+    """Las páginas en un aparato de Qt (PDF o impresora) ya abierto con p; nueva() pasa de página."""
+    k = aparato.logicalDpiX() / 25.4
+    for i, j in enumerate(jpegs):
+        if i:
+            nueva()
+        dibujar(p, hoja, estilo, i, j, k)
 
 
 def a_pdf(ruta, hoja, estilo, jpegs):
-    w, h = hoja.tam
-    s = cairo.PDFSurface(ruta, w * PT, h * PT)
-    s.set_metadata(cairo.PDF_METADATA_TITLE, hoja.titulo or f"{estilo.titulo} 1:{miles(hoja.escala)}")
-    cr = cairo.Context(s)
-    for i, j in enumerate(jpegs):
-        viva = dibujar(cr, hoja, estilo, i, j)
-        cr.show_page()
-        del viva
-    s.finish()
+    pdf = QPdfWriter(ruta)
+    pdf.setResolution(1200)
+    pdf.setPageLayout(disposicion(hoja))
+    pdf.setTitle(hoja.titulo or f"{estilo.titulo} 1:{miles(hoja.escala)}")
+    pdf.setCreator("Mapas IGN")
+    p = QPainter()
+    if not p.begin(pdf):
+        raise OSError(f"No se puede escribir en {ruta}")
+    try:
+        pintar(pdf, p, hoja, estilo, jpegs, pdf.newPage)
+    finally:
+        p.end()

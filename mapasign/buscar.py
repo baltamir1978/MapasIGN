@@ -2,11 +2,7 @@
 También entiende coordenadas: «43.2, -4.81» o «30 353000 4784900» (UTM)."""
 import re
 
-import requests
-
-from . import VERSION, geo
-
-CAB = {"User-Agent": f"MapasIGN/{VERSION} (Linux)"}
+from . import geo, red
 
 
 def coordenadas(q):
@@ -40,7 +36,7 @@ def photon(js):
 
 
 def buscar(q, lat, lon):
-    """Lista de (nombre, detalle, lat, lon). Lanza requests.RequestException sin red."""
+    """Lista de (nombre, detalle, lat, lon). Lanza red.ErrorRed sin red."""
     c = coordenadas(q)
     if c:
         return [(f"{c[0]:.5f}, {c[1]:.5f}", "Coordenadas", *c)]
@@ -48,16 +44,13 @@ def buscar(q, lat, lon):
     m = re.search(r"(?:^|[\s,])(\d+)[a-zA-Z]?(?:$|[\s,])", q)
     if m:
         try:
-            r = requests.get("https://www.cartociudad.es/geocoder/api/geocoder/candidates",
-                             params={"q": q, "limit": 20}, headers=CAB, timeout=12).json()
+            r = red.get_json("https://www.cartociudad.es/geocoder/api/geocoder/candidates", {"q": q, "limit": 20})
             for o in r:
                 if o.get("type") == "portal" and o.get("portalNumber") == int(m[1]) and o.get("lat"):
                     portales.append((o.get("address", "").rsplit(",", 1)[0].title(),
                                      ", ".join(x for x in (o.get("muni"), o.get("province")) if x), o["lat"], o["lng"]))
             portales.sort(key=lambda o: (o[2] - lat) ** 2 + (o[3] - lon) ** 2)
-        except (requests.RequestException, ValueError, TypeError, AttributeError):
+        except (red.ErrorRed, ValueError, TypeError, AttributeError):
             pass
-    r = requests.get("https://photon.komoot.io/api/", params={"q": q, "limit": 12, "lat": f"{lat:.2f}", "lon": f"{lon:.2f}"},
-                     headers=CAB, timeout=12)
-    r.raise_for_status()
-    return (portales + photon(r.json()))[:14]
+    r = red.get_json("https://photon.komoot.io/api/", {"q": q, "limit": 12, "lat": f"{lat:.2f}", "lon": f"{lon:.2f}"})
+    return (portales + photon(r))[:14]

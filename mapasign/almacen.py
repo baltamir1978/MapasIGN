@@ -7,9 +7,7 @@ import sqlite3
 import threading
 import time
 
-import requests
-
-from . import VERSION, geo
+from . import geo, red
 from .capas import CAPAS
 
 TOPE = 100_000                  # teselas por mapa guardado: el IGN es un servicio público
@@ -49,7 +47,6 @@ class Almacen:
         self.ruta = ruta
         self.db = sqlite3.connect(ruta, check_same_thread=False)
         self.cerrojo = threading.Lock()
-        self.local = threading.local()
         self.db.executescript("""
             pragma journal_mode=wal; pragma synchronous=normal;
             create table if not exists teselas(capa text, z int, x int, y int, fecha int, datos blob,
@@ -66,20 +63,17 @@ class Almacen:
         return f[0] if f else None
 
     def bajar(self, capa, z, x, y):
-        if not hasattr(self.local, "s"):
-            self.local.s = requests.Session()
-            self.local.s.headers["User-Agent"] = f"MapasIGN/{VERSION} (Linux)"
         try:
-            r = self.local.s.get(capa.url(z, x, y), timeout=(8, 25))
-        except requests.RequestException as e:
+            estado, tipo, datos = red.get(capa.url(z, x, y), timeout=25)
+        except red.ErrorRed as e:
             raise SinRed(str(e)) from e
         # El IGN contesta a veces 200 con un XML de error: no se guarda.
-        if r.status_code != 200 or not r.headers.get("content-type", "").startswith("image/") or not r.content:
-            raise SinRed(f"El IGN contestó {r.status_code}")
+        if estado != 200 or not tipo.startswith("image/") or not datos:
+            raise SinRed(f"El IGN contestó {estado}")
         with self.cerrojo, self.db:
             self.db.execute("insert or replace into teselas values(?,?,?,?,?,?)",
-                            (capa.clave, z, x, y, int(time.time()), r.content))
-        return r.content
+                            (capa.clave, z, x, y, int(time.time()), datos))
+        return datos
 
     def tesela(self, capa, z, x, y, red=True):
         """Lo guardado o, si no está, del IGN. None si no se puede."""

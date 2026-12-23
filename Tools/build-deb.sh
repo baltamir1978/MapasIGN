@@ -15,7 +15,7 @@ Package: mapas-ign
 Version: $V
 Architecture: all
 Maintainer: Bruno Altamirano <baltamir1978@users.noreply.github.com>
-Depends: python3 (>= 3.11), python3-gi, python3-gi-cairo, python3-cairo, python3-pil, python3-requests, gir1.2-gtk-4.0, gir1.2-adw-1 (>= 1.7)
+Depends: python3 (>= 3.11), python3-pyqt6, python3-pil
 Section: science
 Priority: optional
 Description: Ver, guardar e imprimir los mapas del IGN

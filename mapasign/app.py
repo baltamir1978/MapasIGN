@@ -1,23 +1,33 @@
+import copy
 import datetime
 import json
 import os
 import sys
 import threading
+import time
 
-import cairo  # noqa: F401  (lo necesita append_cairo)
-import gi
-gi.require_version("Gtk", "4.0")
-gi.require_version("Adw", "1")
-from gi.repository import Adw, Gdk, Gio, GLib, Gtk
+from PyQt6.QtCore import QObject, QPoint, Qt, QTimer, QUrl, pyqtSignal
+from PyQt6.QtGui import QAction, QDesktopServices, QIcon, QKeySequence, QPainter, QPalette, QShortcut
+from PyQt6.QtPrintSupport import QPrintDialog, QPrinter
+from PyQt6.QtWidgets import (QApplication, QButtonGroup, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog,
+                             QFormLayout, QFrame, QGroupBox, QHBoxLayout, QLabel, QLineEdit, QListWidget,
+                             QListWidgetItem, QMainWindow, QMenu, QMessageBox, QProgressBar, QPushButton, QScrollArea,
+                             QSpinBox, QSplitter, QTabWidget, QToolButton, QVBoxLayout, QWidget)
 
 from . import APP_ID, VERSION, almacen, buscar, geo, hoja
 from .capas import ATRIBUCION, ESTILOS
 from .mapa import Mapa
 
-DATOS = os.path.join(GLib.get_user_data_dir(), "mapas-ign")
-AJUSTES = os.path.join(GLib.get_user_config_dir(), "mapas-ign.json")
+
+def _xdg(var, defecto):
+    return os.environ.get(var) or os.path.expanduser(defecto)
+
+
+DATOS = os.path.join(_xdg("XDG_DATA_HOME", "~/.local/share"), "mapas-ign")
+AJUSTES = os.path.join(_xdg("XDG_CONFIG_HOME", "~/.config"), "mapas-ign.json")
 DETALLES = ["Automático", "Más nítido, letra pequeña", "Más simple, letra grande"]
 VALOR_DETALLE = [0, 1, -1]
+OSD = "background: rgba(30, 30, 30, 0.78); color: white; border-radius: 6px;"
 
 
 def tam(b):
@@ -27,113 +37,256 @@ def tam(b):
         b /= 1024
 
 
-def fila(titulo, opciones, elegido=0):
-    f = Adw.ComboRow(title=titulo, model=Gtk.StringList.new(opciones))
-    f.set_selected(elegido)
+def icono(*nombres):
+    for n in nombres:
+        if QIcon.hasThemeIcon(n):
+            return QIcon.fromTheme(n)
+    return QIcon()
+
+
+def formulario(caja):
+    f = QFormLayout(caja)
+    f.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.AllNonFixedFieldsGrow)
     return f
 
 
-class Ventana(Adw.ApplicationWindow):
-    def __init__(self, app):
-        super().__init__(application=app, title="Mapas IGN", default_width=1180, default_height=760)
-        self.set_size_request(360, 400)
+def combo(opciones, elegido=0):
+    c = QComboBox()
+    c.addItems(opciones)
+    c.setCurrentIndex(elegido)
+    return c
+
+
+def nota(texto):
+    l = QLabel(texto)
+    l.setWordWrap(True)
+    l.setForegroundRole(QPalette.ColorRole.PlaceholderText)    # gris, como texto secundario (sin desactivarla)
+    return l
+
+
+class Puente(QObject):
+    """Los hilos no pueden tocar la ventana: le pasan funciones que se ejecutan en el suyo."""
+    hecho = pyqtSignal(object)
+
+    def __init__(self):
+        super().__init__()
+        self.hecho.connect(lambda f: f())
+
+    def luego(self, f, *a):
+        self.hecho.emit(lambda: f(*a))
+
+
+class Aviso(QFrame):
+    """Aviso que se va solo, abajo en el centro del mapa, con un botón si hace falta."""
+
+    def __init__(self, padre):
+        super().__init__(padre)
+        self.setStyleSheet("Aviso { background: rgba(30, 30, 30, 0.9); border-radius: 8px; }"
+                           "QLabel { color: white; } QPushButton { color: white; background: rgba(255,255,255,0.15);"
+                           " border: none; border-radius: 4px; padding: 4px 10px; }")
+        c = QHBoxLayout(self)
+        c.setContentsMargins(14, 8, 10, 8)
+        self.texto = QLabel()
+        self.texto.setWordWrap(True)
+        self.texto.setTextFormat(Qt.TextFormat.PlainText)
+        self.boton = QPushButton()
+        self.boton.clicked.connect(self._pulsa)
+        c.addWidget(self.texto, 1)
+        c.addWidget(self.boton)
+        self.accion = None
+        self.reloj = QTimer(self, singleShot=True, timeout=self.hide)
+        self.hide()
+
+    def mostrar(self, texto, boton=None, accion=None, segundos=5):
+        self.texto.setText(texto)
+        self.accion = accion
+        self.boton.setVisible(bool(boton))
+        self.boton.setText(boton or "")
+        self.colocar()
+        self.show()
+        self.raise_()
+        self.reloj.start(segundos * 1000)
+
+    def colocar(self):
+        p = self.parentWidget()
+        w = min(560, p.width() - 40)
+        self.setFixedWidth(w)
+        self.adjustSize()
+        self.move((p.width() - w) // 2, p.height() - self.height() - 44)
+
+    def _pulsa(self):
+        self.hide()
+        if self.accion:
+            self.accion()
+
+
+class Lienzo(QWidget):
+    """El mapa con sus botones encima."""
+
+    def __init__(self, mapa):
+        super().__init__()
+        self.mapa = mapa
+        mapa.setParent(self)
+        self.estilos = QFrame(self)
+        self.estilos.setStyleSheet("QFrame { background: rgba(30,30,30,0.78); border-radius: 8px; }"
+                                   "QToolButton { color: white; border: none; border-radius: 6px; padding: 5px 12px; }"
+                                   "QToolButton:checked { background: rgba(255,255,255,0.25); }"
+                                   "QToolButton:hover:!checked { background: rgba(255,255,255,0.1); }")
+        c = QHBoxLayout(self.estilos)
+        c.setContentsMargins(4, 4, 4, 4)
+        c.setSpacing(2)
+        self.grupo = QButtonGroup(self)
+        self.botones = {}
+        for e in ESTILOS.values():
+            b = QToolButton(text=e.titulo, checkable=True)
+            self.grupo.addButton(b)
+            self.botones[e.clave] = b
+            c.addWidget(b)
+        self.zoom = []
+        for d, tip, txt in ((1, "Acercar (+)", "+"), (-1, "Alejar (−)", "−")):
+            b = QToolButton(self, text=txt, toolTip=tip)   # texto blanco: los iconos del tema salen oscuros sobre el fondo
+            b.setFixedSize(36, 36)
+            b.setStyleSheet("QToolButton { background: rgba(30,30,30,0.78); border-radius: 18px; border: none;"
+                            " color: white; font-size: 16pt; }"
+                            "QToolButton:hover { background: rgba(60,60,60,0.9); }")
+            b.clicked.connect(lambda _, d=d: mapa.poner_zoom(mapa.zoom + d))
+            self.zoom.append(b)
+        self.estado = QLabel(self)
+        self.atrib = QLabel("© Instituto Geográfico Nacional", self)
+        for l in (self.estado, self.atrib):
+            l.setStyleSheet(OSD + "padding: 3px 8px; font-size: 9pt;")
+        self.aviso = Aviso(self)
+
+    def resizeEvent(self, e):
+        w, h = self.width(), self.height()
+        self.mapa.setGeometry(0, 0, w, h)
+        self.estilos.adjustSize()
+        self.estilos.move((w - self.estilos.width()) // 2, 10)
+        for i, b in enumerate(reversed(self.zoom)):
+            b.move(w - 12 - b.width(), h - 40 - b.height() - i * (b.height() + 6))
+        self.atrib.adjustSize()
+        self.atrib.move(w - self.atrib.width() - 8, h - self.atrib.height() - 8)
+        self.estado.setMaximumWidth(max(50, w - self.atrib.width() - 30))
+        self.estado.adjustSize()
+        self.estado.move(8, h - self.estado.height() - 8)
+        if self.aviso.isVisible():
+            self.aviso.colocar()
+
+    def poner_estado(self, t):
+        self.estado.setText(t)
+        self.estado.adjustSize()
+        self.estado.move(8, self.height() - self.estado.height() - 8)
+
+
+class Ventana(QMainWindow):
+    def __init__(self):
+        super().__init__()
+        self.setWindowTitle("Mapas IGN")
+        self.resize(1180, 760)
+        self.setMinimumSize(360, 400)
         self.alm = almacen.Almacen(os.path.join(DATOS, "teselas.db"))
         self.aj = self._leer_ajustes()
         self.cancelar = None
         self.busqueda = 0
+        self.puente = Puente()
         self.mapa = Mapa(self.alm)
         self.hoja = hoja.Hoja(0, 0)
 
-        # Cabecera
-        cab = Adw.HeaderBar()
-        self.b_panel = Gtk.ToggleButton(icon_name="sidebar-show-symbolic", tooltip_text="Panel (F9)", active=True)
-        cab.pack_start(self.b_panel)
-        self.entrada = Gtk.SearchEntry(placeholder_text="Pueblo, monte, calle o coordenadas", width_chars=34)
-        self.entrada.connect("activate", self._buscar)
-        cab.set_title_widget(self.entrada)
-        menu = Gio.Menu()
-        menu.append("Trabajar sin conexión", "win.sinred")
-        menu.append("Acerca de Mapas IGN", "win.acerca")
-        cab.pack_end(Gtk.MenuButton(icon_name="open-menu-symbolic", menu_model=menu, tooltip_text="Menú", primary=True))
-        self.pop = Gtk.Popover(has_arrow=True, width_request=380)
-        self.pop.set_parent(self.entrada)
-        self.pop.connect("closed", lambda *a: self.mapa.grab_focus())
-        self.lista = Gtk.ListBox(css_classes=["navigation-sidebar"])
-        self.lista.connect("row-activated", self._elige_sitio)
-        self.pop.set_child(Gtk.ScrolledWindow(child=self.lista, propagate_natural_height=True, max_content_height=420,
-                                              hscrollbar_policy=Gtk.PolicyType.NEVER))
+        # Barra de arriba: panel, búsqueda y menú
+        arriba = QWidget()
+        c = QHBoxLayout(arriba)
+        c.setContentsMargins(8, 6, 8, 6)
+        self.b_panel = QToolButton(icon=icono("sidebar-show", "view-split-left-right", "view-sidebar"),
+                                   toolTip="Panel (F9)", checkable=True, checked=True, autoRaise=True)
+        if self.b_panel.icon().isNull():
+            self.b_panel.setText("Panel")
+        self.b_panel.toggled.connect(lambda si: self.panel.setVisible(si))
+        c.addWidget(self.b_panel)
+        c.addStretch(1)
+        self.entrada = QLineEdit(placeholderText="Pueblo, monte, calle o coordenadas", clearButtonEnabled=True)
+        self.entrada.addAction(icono("edit-find", "search"), QLineEdit.ActionPosition.LeadingPosition)
+        self.entrada.setMinimumWidth(200)
+        self.entrada.setMaximumWidth(420)
+        self.entrada.returnPressed.connect(self._buscar)
+        c.addWidget(self.entrada, 3)
+        c.addStretch(1)
+        menu = QMenu(self)
+        self.a_sinred = QAction("Trabajar sin conexión", self, checkable=True)
+        self.a_sinred.toggled.connect(self._sin_red)
+        menu.addAction(self.a_sinred)
+        menu.addAction("Acerca de Mapas IGN", self._acerca)
+        b = QToolButton(icon=icono("application-menu", "open-menu", "open-menu-symbolic"), toolTip="Menú", autoRaise=True,
+                        popupMode=QToolButton.ToolButtonPopupMode.InstantPopup)
+        if b.icon().isNull():
+            b.setText("☰")
+        b.setMenu(menu)
+        c.addWidget(b)
 
-        # Mapa con sus botones
-        capa = Gtk.Overlay(child=self.mapa)
-        self.estilos = Adw.ToggleGroup(halign=Gtk.Align.CENTER, valign=Gtk.Align.START, margin_top=10, css_classes=["osd"])
-        for e in ESTILOS.values():
-            self.estilos.add(Adw.Toggle(name=e.clave, label=e.titulo))
-        capa.add_overlay(self.estilos)
-        zoom = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6, halign=Gtk.Align.END, valign=Gtk.Align.END,
-                       margin_end=12, margin_bottom=40)
-        for ic, d, tip in (("zoom-in-symbolic", 1, "Acercar (+)"), ("zoom-out-symbolic", -1, "Alejar (−)")):
-            b = Gtk.Button(icon_name=ic, css_classes=["osd", "circular"], tooltip_text=tip)
-            b.connect("clicked", lambda _, d=d: self.mapa.poner_zoom(self.mapa.zoom + d))
-            zoom.append(b)
-        capa.add_overlay(zoom)
-        self.estado = Gtk.Label(halign=Gtk.Align.START, valign=Gtk.Align.END, margin_start=8, margin_bottom=8,
-                                css_classes=["osd", "caption", "estado"], ellipsize=3)
-        capa.add_overlay(self.estado)
-        capa.add_overlay(Gtk.Label(label="© Instituto Geográfico Nacional", halign=Gtk.Align.END, valign=Gtk.Align.END,
-                                   margin_end=8, margin_bottom=8, css_classes=["osd", "caption", "estado"]))
+        # Resultados de la búsqueda, en una lista que se abre bajo la entrada
+        self.lista = QListWidget(self)
+        self.lista.setWindowFlags(Qt.WindowType.Popup)
+        self.lista.setMinimumWidth(380)
+        self.lista.itemActivated.connect(self._elige_sitio)
+        self.lista.itemClicked.connect(self._elige_sitio)
 
-        # Panel
-        self.pila = Adw.ViewStack()
-        self.pila.add_titled_with_icon(self._panel_imprimir(), "imprimir", "Imprimir", "printer-symbolic")
-        self.pila.add_titled_with_icon(self._panel_guardados(), "guardados", "Guardados", "folder-download-symbolic")
-        lado = Adw.ToolbarView(content=self.pila)
-        lado.add_top_bar(Adw.HeaderBar(title_widget=Adw.ViewSwitcher(stack=self.pila, policy=Adw.ViewSwitcherPolicy.WIDE),
-                                       show_end_title_buttons=False, show_start_title_buttons=False))
-        self.avisos = Adw.ToastOverlay(child=capa)
-        dentro = Adw.ToolbarView(content=self.avisos)
-        dentro.add_top_bar(cab)
-        self.barra = Gtk.Box(spacing=10, margin_start=12, margin_end=12, margin_top=6, margin_bottom=6)
-        self.prog = Gtk.ProgressBar(hexpand=True, valign=Gtk.Align.CENTER, show_text=True)
-        self.barra.append(self.prog)
-        b = Gtk.Button(label="Cancelar")
-        b.connect("clicked", lambda *a: self.cancelar and self.cancelar.set())
-        self.barra.append(b)
-        self.barra.set_visible(False)
-        dentro.add_bottom_bar(self.barra)
-        split = Adw.OverlaySplitView(sidebar=lado, content=dentro, min_sidebar_width=330, max_sidebar_width=360)
-        split.bind_property("show-sidebar", self.b_panel, "active", 3)      # en los dos sentidos, igualados al crear
-        self.set_content(split)
-        bp = Adw.Breakpoint.new(Adw.BreakpointCondition.parse("max-width: 820sp"))
-        bp.add_setter(split, "collapsed", True)
-        self.add_breakpoint(bp)
+        # Mapa, panel y barra de progreso
+        self.lienzo = Lienzo(self.mapa)
+        self.panel = QTabWidget()
+        self.panel.setDocumentMode(True)
+        self.panel.addTab(self._desplazable(self._panel_imprimir()), icono("document-print"), "Imprimir")
+        self.panel.addTab(self._desplazable(self._panel_guardados()), icono("folder-download", "document-save"), "Guardados")
+        self.panel.setMinimumWidth(320)
+        self.panel.setMaximumWidth(400)
+        div = QSplitter()
+        div.addWidget(self.panel)
+        div.addWidget(self.lienzo)
+        div.setStretchFactor(1, 1)
+        div.setCollapsible(1, False)
+        div.setSizes([340, 840])
+        self.barra = QWidget()
+        c = QHBoxLayout(self.barra)
+        c.setContentsMargins(12, 4, 12, 6)
+        self.prog = QProgressBar(textVisible=True)
+        c.addWidget(self.prog, 1)
+        b = QPushButton("Cancelar")
+        b.clicked.connect(lambda: self.cancelar and self.cancelar.set())
+        c.addWidget(b)
+        self.barra.hide()
+        todo = QWidget()
+        c = QVBoxLayout(todo)
+        c.setContentsMargins(0, 0, 0, 0)
+        c.setSpacing(0)
+        c.addWidget(arriba)
+        c.addWidget(div, 1)
+        c.addWidget(self.barra)
+        self.setCentralWidget(todo)
 
-        # Acciones
-        for n, f, t in (("acerca", self._acerca, None), ("pdf", self._pdf, "<Control>s"), ("imprimir", self._imprimir, "<Control>p"),
-                        ("buscar", lambda *a: self.entrada.grab_focus(), "<Control>f"),
-                        ("panel", lambda *a: self.b_panel.set_active(not self.b_panel.get_active()), "F9")):
-            a = Gio.SimpleAction.new(n)
-            a.connect("activate", f)
-            self.add_action(a)
-            if t:
-                app.set_accels_for_action(f"win.{n}", [t])
-        a = Gio.SimpleAction.new_stateful("sinred", None, GLib.Variant("b", False))
-        a.connect("change-state", self._sin_red)
-        self.add_action(a)
+        # Atajos
+        for tecla, f in (("Ctrl+S", self._pdf), ("Ctrl+P", self._imprimir), ("Ctrl+F", self._foco_busqueda),
+                         ("F9", self.b_panel.toggle)):
+            QShortcut(QKeySequence(tecla), self, f)
 
         # Estado inicial
-        z = self.aj.get("vista", [43.2, -4.81, 13])
-        self.mapa.ir(*z)
-        self.estilos.connect("notify::active-name", lambda *a: self._estilo())
-        self.estilos.set_active_name(self.aj.get("estilo") if self.aj.get("estilo") in ESTILOS else "topo")
-        self._estilo()
-        self.mapa.connect("movido", lambda *a: self._donde(*self.mapa.centro()))
-        self.mapa.connect("cursor", lambda m, la, lo: self._donde(la, lo))
-        self.pila.connect("notify::visible-child-name", lambda *a: self._cambia_panel())
+        self.mapa.ir(*self.aj.get("vista", [43.2, -4.81, 13]))
+        est = self.aj.get("estilo") if self.aj.get("estilo") in ESTILOS else "topo"
+        self.lienzo.botones[est].setChecked(True)
+        self._estilo(est)
+        for k, b in self.lienzo.botones.items():
+            b.clicked.connect(lambda _, k=k: self._estilo(k))
+        self.mapa.movido.connect(lambda: self._donde(*self.mapa.centro()))
+        self.mapa.cursor.connect(self._donde)
+        self.panel.currentChanged.connect(lambda _: self._cambia_panel())
         self._cambia_hoja(encuadra=False)
         self._llenar_guardados()
         self._cambia_panel()
         self._donde(*self.mapa.centro())
-        self.connect("close-request", self._cerrar)
+        self.mapa.setFocus()
+
+    def _desplazable(self, w):
+        s = QScrollArea(widgetResizable=True, frameShape=QFrame.Shape.NoFrame)
+        s.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        s.setWidget(w)
+        return s
 
     # --- ajustes ---
     def _leer_ajustes(self):
@@ -143,45 +296,46 @@ class Ventana(Adw.ApplicationWindow):
         except (OSError, ValueError):
             return {}
 
-    def _cerrar(self, *a):
+    def closeEvent(self, e):
         self.aj.update(vista=[*self.mapa.centro(), self.mapa.zoom], estilo=self.mapa.estilo.clave,
-                       papel=self.f_papel.get_selected(), orienta=self.f_orienta.get_selected(),
-                       escala=self.f_escala.get_selected(), cuadricula=self.f_cuad.get_active())
+                       papel=self.f_papel.currentIndex(), orienta=self.f_orienta.currentIndex(),
+                       escala=self.f_escala.currentIndex(), cuadricula=self.f_cuad.isChecked())
         os.makedirs(os.path.dirname(AJUSTES), exist_ok=True)
         with open(AJUSTES, "w") as f:
             json.dump(self.aj, f)
         if self.cancelar:
             self.cancelar.set()
         self.mapa.ex.shutdown(wait=False, cancel_futures=True)
-        self.pop.unparent()
-        return False
+        e.accept()
 
-    def aviso(self, t):
-        self.avisos.add_toast(Adw.Toast(title=GLib.markup_escape_text(t), timeout=5))
+    def aviso(self, t, boton=None, accion=None, segundos=5):
+        self.lienzo.aviso.mostrar(t, boton, accion, segundos)
 
-    def _acerca(self, *a):
-        Adw.AboutDialog(application_name="Mapas IGN", application_icon=APP_ID, version=VERSION, developer_name="Bruno Altamirano",
-                        comments="Ver, guardar e imprimir a escala los mapas del IGN.\n\nMapas: " + ATRIBUCION +
-                        "\nBúsqueda: Photon (© colaboradores de OpenStreetMap) y CartoCiudad (IGN)").present(self)
+    def _acerca(self):
+        QMessageBox.about(self, "Acerca de Mapas IGN",
+                          f"<h3>Mapas IGN {VERSION}</h3><p>Ver, guardar e imprimir a escala los mapas del IGN.</p>"
+                          f"<p>Mapas: {ATRIBUCION}<br>Búsqueda: Photon (© colaboradores de OpenStreetMap) y CartoCiudad (IGN)</p>"
+                          "<p>Bruno Altamirano · Licencia MIT</p>")
 
-    def _sin_red(self, a, v):
-        a.set_state(v)
-        self.mapa.red = not v.get_boolean()
+    def _sin_red(self, si):
+        self.mapa.red = not si
         self.mapa.reintentar()
 
     # --- mapa ---
-    def _estilo(self):
-        k = self.estilos.get_active_name()
-        if k:
-            self.mapa.poner_estilo(k)
-            self._detalle()
+    def _estilo(self, k):
+        self.mapa.poner_estilo(k)
+        self._detalle()
 
     def _donde(self, lat, lon):
         h, e, n = geo.a_utm(lat, lon)
-        self.estado.set_label(f"{lat:.5f}, {lon:.5f}   ·   UTM {h}N {e:.0f} {n:.0f}   ·   zoom {self.mapa.zoom:.1f}")
+        self.lienzo.poner_estado(f"{lat:.5f}, {lon:.5f}   ·   UTM {h}N {e:.0f} {n:.0f}   ·   zoom {self.mapa.zoom:.1f}")
 
-    def _buscar(self, *a):
-        q = self.entrada.get_text().strip()
+    def _foco_busqueda(self):
+        self.entrada.setFocus()
+        self.entrada.selectAll()
+
+    def _buscar(self):
+        q = self.entrada.text().strip()
         if not q:
             return
         self.busqueda += 1
@@ -193,7 +347,7 @@ class Ventana(Adw.ApplicationWindow):
                 r, e = buscar.buscar(q, lat, lon), None
             except Exception as x:
                 r, e = [], x
-            GLib.idle_add(llega, r, e)
+            self.puente.luego(llega, r, e)
 
         def llega(r, e):
             if n != self.busqueda:
@@ -203,73 +357,86 @@ class Ventana(Adw.ApplicationWindow):
             elif not r:
                 self.aviso("No se ha encontrado nada")
             else:
-                self.lista.remove_all()
+                self.lista.clear()
                 for s in r:
-                    f = Adw.ActionRow(title=GLib.markup_escape_text(s[0]), subtitle=GLib.markup_escape_text(s[1]), activatable=True)
-                    f.sitio = s
-                    self.lista.append(f)
-                self.pop.popup()
+                    i = QListWidgetItem(s[0] + (f"\n{s[1]}" if s[1] else ""))
+                    i.setData(Qt.ItemDataRole.UserRole, s)
+                    self.lista.addItem(i)
+                self.lista.setCurrentRow(0)
+                w = max(380, self.entrada.width())
+                alto = min(420, sum(self.lista.sizeHintForRow(i) for i in range(self.lista.count())) + 8)
+                self.lista.resize(w, alto)
+                self.lista.move(self.entrada.mapToGlobal(QPoint(0, self.entrada.height() + 2)))
+                self.lista.show()
+                self.lista.setFocus()
         threading.Thread(target=hilo, daemon=True).start()
 
-    def _elige_sitio(self, l, f):
-        nombre, _, lat, lon = f.sitio
-        self.pop.popdown()
+    def _elige_sitio(self, i):
+        nombre, _, lat, lon = i.data(Qt.ItemDataRole.UserRole)
+        self.lista.hide()
         self.mapa.marca = (lat, lon, nombre)
         self.mapa.ir(lat, lon, max(self.mapa.zoom, 14))
+        self.mapa.setFocus()
 
     # --- imprimir ---
     def _panel_imprimir(self):
-        p = Adw.PreferencesPage()
-        g = Adw.PreferencesGroup(title="Hoja", description="Mueve el mapa para colocar lo que quieras dentro del recuadro rojo.")
-        self.f_titulo = Adw.EntryRow(title="Título (opcional)")
-        self.f_papel = fila("Papel", list(hoja.PAPELES), min(1, self.aj.get("papel", 0)))
-        self.f_orienta = fila("Orientación", ["Vertical", "Apaisado"], min(1, self.aj.get("orienta", 0)))
-        self.f_escala = fila("Escala", [f"1:{hoja.miles(e)}" for e in hoja.ESCALAS], min(len(hoja.ESCALAS) - 1, self.aj.get("escala", 3)))
-        self.f_cuad = Adw.SwitchRow(title="Cuadrícula UTM", subtitle="Para dar y buscar coordenadas con el mapa en la mano",
-                                    active=self.aj.get("cuadricula", True))
-        self.f_det = fila("Detalle", DETALLES)
-        for f in (self.f_titulo, self.f_papel, self.f_orienta, self.f_escala, self.f_det, self.f_cuad):
-            g.add(f)
-        p.add(g)
-        g = Adw.PreferencesGroup(title="Mural de varias hojas", description="Se solapan 1 cm para pegarlas.")
-        self.f_cols = Adw.SpinRow.new_with_range(1, 6, 1)
-        self.f_cols.set_title("Hojas a lo ancho")
-        self.f_filas = Adw.SpinRow.new_with_range(1, 6, 1)
-        self.f_filas.set_title("Hojas a lo alto")
-        g.add(self.f_cols)
-        g.add(self.f_filas)
-        p.add(g)
-        for f in (self.f_papel, self.f_orienta, self.f_escala):
-            f.connect("notify::selected", lambda *a: self._cambia_hoja())
-        for f in (self.f_cols, self.f_filas):
-            f.connect("notify::value", lambda *a: self._cambia_hoja())
-        self.f_cuad.connect("notify::active", lambda *a: self._cambia_hoja(False))
-        self.f_det.connect("notify::selected", lambda *a: self._cambia_hoja(False))
-        g = Adw.PreferencesGroup()
-        self.resumen = Gtk.Label(wrap=True, xalign=0, css_classes=["dim-label", "caption"], margin_bottom=10)
-        g.add(self.resumen)
-        caja = Gtk.Box(spacing=10, homogeneous=True)
-        self.b_pdf = Gtk.Button(label="Guardar PDF…", action_name="win.pdf", css_classes=["pill"])
-        self.b_imp = Gtk.Button(label="Imprimir…", action_name="win.imprimir", css_classes=["pill", "suggested-action"])
-        caja.append(self.b_pdf)
-        caja.append(self.b_imp)
-        g.add(caja)
-        p.add(g)
+        p = QWidget()
+        c = QVBoxLayout(p)
+        g = QGroupBox("Hoja")
+        f = formulario(g)
+        f.addRow(nota("Mueve el mapa para colocar lo que quieras dentro del recuadro rojo."))
+        self.f_titulo = QLineEdit(placeholderText="Opcional")
+        self.f_papel = combo(list(hoja.PAPELES), min(1, self.aj.get("papel", 0)))
+        self.f_orienta = combo(["Vertical", "Apaisado"], min(1, self.aj.get("orienta", 0)))
+        self.f_escala = combo([f"1:{hoja.miles(e)}" for e in hoja.ESCALAS], min(len(hoja.ESCALAS) - 1, self.aj.get("escala", 3)))
+        self.f_det = combo(DETALLES)
+        self.f_cuad = QCheckBox("Cuadrícula UTM", checked=self.aj.get("cuadricula", True),
+                                toolTip="Para dar y buscar coordenadas con el mapa en la mano")
+        for t, w in (("Título", self.f_titulo), ("Papel", self.f_papel), ("Orientación", self.f_orienta),
+                     ("Escala", self.f_escala), ("Detalle", self.f_det)):
+            f.addRow(t, w)
+        f.addRow(self.f_cuad)
+        c.addWidget(g)
+        g = QGroupBox("Mural de varias hojas")
+        f = formulario(g)
+        f.addRow(nota("Se solapan 1 cm para pegarlas."))
+        self.f_cols = QSpinBox(minimum=1, maximum=6)
+        self.f_filas = QSpinBox(minimum=1, maximum=6)
+        f.addRow("Hojas a lo ancho", self.f_cols)
+        f.addRow("Hojas a lo alto", self.f_filas)
+        c.addWidget(g)
+        for w in (self.f_papel, self.f_orienta, self.f_escala):
+            w.currentIndexChanged.connect(lambda _: self._cambia_hoja())
+        for w in (self.f_cols, self.f_filas):
+            w.valueChanged.connect(lambda _: self._cambia_hoja())
+        self.f_cuad.toggled.connect(lambda _: self._cambia_hoja(False))
+        self.f_det.currentIndexChanged.connect(lambda _: self._cambia_hoja(False))
+        self.resumen = nota("")
+        c.addWidget(self.resumen)
+        b = QHBoxLayout()
+        self.b_pdf = QPushButton(icono("document-save"), "Guardar PDF…")
+        self.b_pdf.clicked.connect(self._pdf)
+        self.b_imp = QPushButton(icono("document-print"), "Imprimir…", default=True)
+        self.b_imp.clicked.connect(self._imprimir)
+        b.addWidget(self.b_pdf)
+        b.addWidget(self.b_imp)
+        c.addLayout(b)
+        c.addStretch(1)
         return p
 
     def _cambia_hoja(self, encuadra=True):
         h = self.hoja
-        h.papel = list(hoja.PAPELES)[self.f_papel.get_selected()]
-        h.apaisado = self.f_orienta.get_selected() == 1
-        h.escala = hoja.ESCALAS[self.f_escala.get_selected()]
-        h.columnas, h.filas = int(self.f_cols.get_value()), int(self.f_filas.get_value())
-        h.cuadricula = self.f_cuad.get_active()
-        h.detalle = VALOR_DETALLE[self.f_det.get_selected()]
+        h.papel = list(hoja.PAPELES)[self.f_papel.currentIndex()]
+        h.apaisado = self.f_orienta.currentIndex() == 1
+        h.escala = hoja.ESCALAS[self.f_escala.currentIndex()]
+        h.columnas, h.filas = self.f_cols.value(), self.f_filas.value()
+        h.cuadricula = self.f_cuad.isChecked()
+        h.detalle = VALOR_DETALLE[self.f_det.currentIndex()]
         h.lat, h.lon = self.mapa.centro()
         self._detalle()
         if encuadra:
             self._encuadra()
-        self.mapa.queue_draw()
+        self.mapa.update()
 
     def _encuadra(self):
         ps = self.hoja.paginas()
@@ -288,44 +455,42 @@ class Ventana(Adw.ApplicationWindow):
             t += f", en {h.columnas * h.filas} hojas {h.papel}"
         if ppp < 110:
             t += ". Poca resolución para esta escala: saldrá algo borroso"
-        self.resumen.set_label(t + ".")
+        self.resumen.setText(t + ".")
 
     def _cambia_panel(self):
-        imp = self.pila.get_visible_child_name() == "imprimir"
+        imp = self.panel.currentIndex() == 0
         self.mapa.hoja = self.hoja if imp else None
         self._zonas()
         if imp:
-            GLib.idle_add(self._encuadra)
+            QTimer.singleShot(0, self._encuadra)
 
     def _ocupada(self, si, texto=""):
-        self.barra.set_visible(si)
-        self.prog.set_fraction(0)
-        self.prog.set_text(texto)
-        for n in ("pdf", "imprimir"):
-            self.lookup_action(n).set_enabled(not si)
-        self.b_guardar.set_sensitive(not si)
+        self.barra.setVisible(si)
+        self.prog.setValue(0)
+        self.prog.setFormat(texto)
+        for b in (self.b_pdf, self.b_imp, self.b_guardar):
+            b.setEnabled(not si)
         if not si:
             self.cancelar = None
 
     def _avance(self, texto):
-        ultimo = [0]
+        ultimo = [0.0]
 
         def f(hechas, total):
-            t = GLib.get_monotonic_time()
-            if t - ultimo[0] > 100_000 or hechas == total:
+            t = time.monotonic()
+            if t - ultimo[0] > 0.1 or hechas == total:
                 ultimo[0] = t
-                GLib.idle_add(lambda: (self.prog.set_fraction(hechas / max(1, total)),
-                                       self.prog.set_text(f"{texto}: {hoja.miles(hechas)} de {hoja.miles(total)}")) and False)
+                self.puente.luego(lambda: (self.prog.setMaximum(max(1, total)), self.prog.setValue(hechas),
+                                           self.prog.setFormat(f"{texto}: {hoja.miles(hechas)} de {hoja.miles(total)}")))
         return f
 
     def _componer(self, luego):
         """Prepara las páginas en un hilo y llama a luego(hoja, estilo, jpegs)."""
         if self.cancelar:
             return
-        import copy
         h = copy.copy(self.hoja)
         h.lat, h.lon = self.mapa.centro()
-        h.titulo = self.f_titulo.get_text()
+        h.titulo = self.f_titulo.text()
         e = self.mapa.estilo
         ps = h.paginas()
         self.cancelar = cancel = threading.Event()
@@ -342,7 +507,7 @@ class Ventana(Adw.ApplicationWindow):
                     faltan += f
             except Exception as x:
                 error = x
-            GLib.idle_add(fin, js, faltan, error)
+            self.puente.luego(fin, js, faltan, error)
 
         def fin(js, faltan, error):
             parado = cancel.is_set()
@@ -351,150 +516,179 @@ class Ventana(Adw.ApplicationWindow):
                 self.aviso(f"No se ha podido preparar el mapa: {error}")
             elif not parado:
                 if faltan:
-                    d = Adw.AlertDialog(heading="Falta parte del mapa", body=f"No se han podido bajar {hoja.miles(faltan)} teselas: esas zonas "
-                                        "saldrán borrosas o en blanco. Puede ser la conexión o que el IGN no cubra esa zona.")
-                    d.add_response("no", "Cancelar")
-                    d.add_response("si", "Seguir")
-                    d.connect("response", lambda _, r: r == "si" and luego(h, e, js))
-                    d.present(self)
+                    r = QMessageBox.warning(self, "Falta parte del mapa",
+                                            f"No se han podido bajar {hoja.miles(faltan)} teselas: esas zonas saldrán borrosas o "
+                                            "en blanco. Puede ser la conexión o que el IGN no cubra esa zona.",
+                                            QMessageBox.StandardButton.Cancel | QMessageBox.StandardButton.Ok,
+                                            QMessageBox.StandardButton.Ok)
+                    if r == QMessageBox.StandardButton.Ok:
+                        luego(h, e, js)
                 else:
                     luego(h, e, js)
         threading.Thread(target=hilo, daemon=True).start()
 
-    def _pdf(self, *a):
+    def _pdf(self):
         def luego(h, e, js):
             nombre = (h.titulo.strip() or f"Mapa {e.titulo.lower()}").replace("/", "-")
-            d = Gtk.FileDialog(title="Guardar PDF", initial_name=f"{nombre} 1-{h.escala} {h.papel}.pdf")
-
-            def elegido(d, r):
-                try:
-                    ruta = d.save_finish(r).get_path()
-                except GLib.Error:
-                    return
-                try:
-                    hoja.a_pdf(ruta, h, e, js)
-                except Exception as x:
-                    return self.aviso(f"No se ha podido guardar: {x}")
-                t = Adw.Toast(title="PDF guardado. Al imprimirlo, elige «tamaño real» (100 %)", button_label="Abrir", timeout=8)
-                t.connect("button-clicked", lambda *a: Gtk.FileLauncher.new(Gio.File.new_for_path(ruta)).launch(self, None, None))
-                self.avisos.add_toast(t)
-            d.save(self, None, elegido)
+            carpeta = self.aj.get("carpeta_pdf") or os.path.expanduser("~")
+            ruta, _ = QFileDialog.getSaveFileName(self, "Guardar PDF", os.path.join(carpeta, f"{nombre} 1-{h.escala} {h.papel}.pdf"),
+                                                  "PDF (*.pdf)")
+            if not ruta:
+                return
+            if not ruta.lower().endswith(".pdf"):
+                ruta += ".pdf"
+            self.aj["carpeta_pdf"] = os.path.dirname(ruta)
+            try:
+                hoja.a_pdf(ruta, h, e, js)
+            except Exception as x:
+                return self.aviso(f"No se ha podido guardar: {x}")
+            self.aviso("PDF guardado. Al imprimirlo, elige «tamaño real» (100 %)", "Abrir",
+                       lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(ruta)), 8)
         self._componer(luego)
 
-    def _imprimir(self, *a):
+    def _imprimir(self):
         def luego(h, e, js):
-            op = Gtk.PrintOperation(job_name=h.titulo or "Mapa IGN", n_pages=len(js), use_full_page=True, unit=Gtk.Unit.POINTS,
-                                    embed_page_setup=False)
-            ps = Gtk.PageSetup()
-            ps.set_paper_size(Gtk.PaperSize.new("iso_" + h.papel.lower()))
-            ps.set_orientation(Gtk.PageOrientation.LANDSCAPE if h.apaisado else Gtk.PageOrientation.PORTRAIT)
-            op.set_default_page_setup(ps)
-            vivas = []                      # GTK llama a show_page después de draw-page: ver hoja.dibujar
-
-            def pagina(op, c, i):
-                vivas.append(hoja.dibujar(c.get_cairo_context(), h, e, i, js[i]))
-                del vivas[:-2]
-            op.connect("draw-page", pagina)
+            pr = QPrinter(QPrinter.PrinterMode.HighResolution)
+            pr.setDocName(h.titulo or "Mapa IGN")
+            pr.setFullPage(True)            # las medidas de la hoja van desde el borde del papel
+            pr.setPageLayout(hoja.disposicion(h))
+            d = QPrintDialog(pr, self)
+            d.setOption(QPrintDialog.PrintDialogOption.PrintPageRange, False)
+            if d.exec() != QDialog.DialogCode.Accepted:
+                return
+            pedido = hoja.disposicion(h).pageSize().id()
+            p = None
             try:
-                if op.run(Gtk.PrintOperationAction.PRINT_DIALOG, self) == Gtk.PrintOperationResult.APPLY:
-                    self.aviso("Enviado a la impresora")
-            except GLib.Error as x:
-                self.aviso(f"No se ha podido imprimir: {x.message}")
+                p = QPainter()
+                if not p.begin(pr):
+                    return self.aviso("No se ha podido imprimir: la impresora no responde")
+                hoja.pintar(pr, p, h, e, js, pr.newPage)
+            except Exception as x:
+                return self.aviso(f"No se ha podido imprimir: {x}")
+            finally:
+                if p is not None and p.isActive():
+                    p.end()
+            if pr.pageLayout().pageSize().id() != pedido:
+                self.aviso(f"Enviado, pero en otro papel que {h.papel}: la escala no será la de la hoja", segundos=8)
+            else:
+                self.aviso("Enviado a la impresora")
         self._componer(luego)
 
     # --- guardados ---
     def _panel_guardados(self):
-        p = Adw.PreferencesPage()
-        g = Adw.PreferencesGroup(description="Coloca en pantalla la zona que quieras tener sin conexión y guárdala.")
-        self.b_guardar = Gtk.Button(label="Guardar esta zona…", css_classes=["pill", "suggested-action"], halign=Gtk.Align.CENTER)
-        self.b_guardar.connect("clicked", self._guardar)
-        g.add(self.b_guardar)
-        p.add(g)
-        self.g_mapas = Adw.PreferencesGroup(title="Mapas guardados")
-        p.add(self.g_mapas)
-        self.filas_mapas = []
+        p = QWidget()
+        c = QVBoxLayout(p)
+        c.addWidget(nota("Coloca en pantalla la zona que quieras tener sin conexión y guárdala."))
+        self.b_guardar = QPushButton(icono("document-save", "folder-download"), "Guardar esta zona…", default=True)
+        self.b_guardar.clicked.connect(self._guardar)
+        c.addWidget(self.b_guardar)
+        g = QGroupBox("Mapas guardados")
+        v = QVBoxLayout(g)
+        self.l_mapas = QListWidget()
+        self.l_mapas.setFrameShape(QFrame.Shape.NoFrame)
+        self.l_mapas.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.l_mapas.setResizeMode(QListWidget.ResizeMode.Adjust)
+        self.l_mapas.itemClicked.connect(lambda i: (m := i.data(Qt.ItemDataRole.UserRole)) and self._ver(m))
+        v.addWidget(self.l_mapas)
+        self.ocupado = nota("")
+        v.addWidget(self.ocupado)
+        c.addWidget(g, 1)
         return p
 
+    def _fila_mapa(self, m):
+        fecha = datetime.date.fromtimestamp(m["fecha"]).strftime("%d-%m-%Y")
+        w = QWidget()
+        c = QHBoxLayout(w)
+        c.setContentsMargins(6, 4, 2, 4)
+        textos = QVBoxLayout()
+        textos.setSpacing(0)
+        t = QLabel(m["nombre"])
+        t.setTextFormat(Qt.TextFormat.PlainText)
+        t.setWordWrap(True)
+        textos.addWidget(t)
+        textos.addWidget(nota(f"{ESTILOS[m['estilo']].titulo}, hasta zoom {m['zmax']}, {fecha}"
+                              + ("" if m["completo"] else "\nIncompleto: pulsa ↻ para seguir")))
+        c.addLayout(textos, 1)
+        for ic, tip, fn in ((("view-refresh",), "Volver a bajarlo para actualizarlo" if m["completo"] else "Seguir bajando", self._renovar),
+                            (("edit-delete", "user-trash"), "Borrar", self._borrar)):
+            b = QToolButton(icon=icono(*ic), toolTip=tip, autoRaise=True)
+            b.clicked.connect(lambda _, fn=fn: fn(m))
+            c.addWidget(b)
+        return w
+
     def _llenar_guardados(self):
-        for f in self.filas_mapas:
-            self.g_mapas.remove(f)
-        self.filas_mapas = []
-        for m in self.alm.mapas():
-            fecha = datetime.date.fromtimestamp(m["fecha"]).strftime("%d-%m-%Y")
-            n = ESTILOS[m["estilo"]].titulo
-            f = Adw.ActionRow(title=GLib.markup_escape_text(m["nombre"]), activatable=True,
-                              subtitle=f"{n}, hasta zoom {m['zmax']}, {fecha}" + ("" if m["completo"] else "\nIncompleto: pulsa ↻ para seguir"))
-            f.connect("activated", lambda _, m=m: self._ver(m))
-            for ic, tip, fn in (("view-refresh-symbolic", "Volver a bajarlo para actualizarlo" if m["completo"] else "Seguir bajando", self._renovar),
-                                ("user-trash-symbolic", "Borrar", self._borrar)):
-                b = Gtk.Button(icon_name=ic, tooltip_text=tip, valign=Gtk.Align.CENTER, css_classes=["flat"])
-                b.connect("clicked", lambda _, m=m, fn=fn: fn(m))
-                f.add_suffix(b)
-            self.g_mapas.add(f)
-            self.filas_mapas.append(f)
-        if not self.filas_mapas:
-            f = Adw.ActionRow(title="Todavía no hay ninguno")
-            self.g_mapas.add(f)
-            self.filas_mapas.append(f)
-        self.g_mapas.set_description(f"Ocupado en disco: {tam(self.alm.ocupado())}, con lo que se ha ido viendo.")
+        self.l_mapas.clear()
+        ms = self.alm.mapas()
+        for m in ms:
+            i = QListWidgetItem()
+            i.setData(Qt.ItemDataRole.UserRole, m)
+            w = self._fila_mapa(m)
+            i.setSizeHint(w.sizeHint())
+            self.l_mapas.addItem(i)
+            self.l_mapas.setItemWidget(i, w)
+        if not ms:
+            i = QListWidgetItem("Todavía no hay ninguno")
+            i.setFlags(Qt.ItemFlag.NoItemFlags)
+            self.l_mapas.addItem(i)
+        self.ocupado.setText(f"Ocupado en disco: {tam(self.alm.ocupado())}, con lo que se ha ido viendo.")
         self._zonas()
 
     def _zonas(self):
-        ver = self.pila.get_visible_child_name() == "guardados"
+        ver = self.panel.currentIndex() == 1
         self.mapa.zonas = [(m["caja"], m["nombre"]) for m in self.alm.mapas()] if ver else []
-        self.mapa.queue_draw()
+        self.mapa.update()
 
     def _ver(self, m):
-        self.estilos.set_active_name(m["estilo"])
+        self.lienzo.botones[m["estilo"]].setChecked(True)
+        self._estilo(m["estilo"])
         self.mapa.encuadrar(*geo.a_mundo(m["lat1"], m["lon0"]), *geo.a_mundo(m["lat0"], m["lon1"]))
 
-    def _guardar(self, *a):
+    def _guardar(self):
         caja = self.mapa.caja()
         e = self.mapa.estilo
-        d = Adw.AlertDialog(heading="Guardar esta zona")
-        g = Adw.PreferencesGroup()
-        nombre = Adw.EntryRow(title="Nombre", text=self.mapa.marca[2] if self.mapa.marca else "")
-        g.add(nombre)
+        d = QDialog(self, windowTitle="Guardar esta zona")
+        f = formulario(d)
+        nombre = QLineEdit(self.mapa.marca[2] if self.mapa.marca else "")
+        f.addRow("Nombre", nombre)
         capas = {}
-        for k, x in ESTILOS.items():
-            capas[k] = Adw.SwitchRow(title=x.titulo, active=x is e)
-            g.add(capas[k])
-        det = Adw.SpinRow.new_with_range(12, 19, 1)
-        det.set_title("Detalle (zoom máximo)")
-        det.set_subtitle("16 basta para andar; 17-18, para ver casas")
-        det.set_value(16)
-        g.add(det)
-        d.set_extra_child(g)
-        d.add_response("no", "Cancelar")
-        d.add_response("si", "Guardar")
-        d.set_response_appearance("si", Adw.ResponseAppearance.SUGGESTED)
-        d.set_default_response("si")
+        for i, (k, x) in enumerate(ESTILOS.items()):
+            capas[k] = QCheckBox(x.titulo, checked=x is e)
+            f.addRow("" if i else "Capas", capas[k])
+        det = QSpinBox(minimum=12, maximum=19, value=16)
+        f.addRow("Detalle (zoom máximo)", det)
+        f.addRow(nota("16 basta para andar; 17-18, para ver casas."))
+        cuenta_l = QLabel()
+        cuenta_l.setWordWrap(True)
+        f.addRow(cuenta_l)
+        botones = QDialogButtonBox(QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel)
+        botones.button(QDialogButtonBox.StandardButton.Save).setText("Guardar")
+        botones.button(QDialogButtonBox.StandardButton.Cancel).setText("Cancelar")
+        botones.accepted.connect(d.accept)
+        botones.rejected.connect(d.reject)
+        f.addRow(botones)
 
         def elegidas():
-            return list(dict.fromkeys(c.clave for k, f in capas.items() if f.get_active() for c in ESTILOS[k].capas))
+            return list(dict.fromkeys(c.clave for k, w in capas.items() if w.isChecked() for c in ESTILOS[k].capas))
 
         def cuenta(*a):
-            _, n, b = almacen.plan(caja, elegidas(), int(det.get_value()))
+            _, n, b = almacen.plan(caja, elegidas(), det.value())
             t = f"{hoja.miles(n)} teselas, unos {tam(b)}"
             if n > almacen.TOPE:
                 t += f". Demasiado (tope {hoja.miles(almacen.TOPE)}): acerca el mapa o baja el detalle"
-            d.set_body(t)
-            d.set_response_enabled("si", 0 < n <= almacen.TOPE and bool(nombre.get_text().strip()))
-        for f in capas.values():
-            f.connect("notify::active", cuenta)
-        det.connect("notify::value", cuenta)
-        nombre.connect("changed", cuenta)
+            cuenta_l.setText(t)
+            botones.button(QDialogButtonBox.StandardButton.Save).setEnabled(0 < n <= almacen.TOPE and bool(nombre.text().strip()))
+        for w in capas.values():
+            w.toggled.connect(cuenta)
+        det.valueChanged.connect(cuenta)
+        nombre.textChanged.connect(cuenta)
         cuenta()
-
-        def responde(_, r):
-            if r != "si":
-                return
-            est = e.clave if capas[e.clave].get_active() else next(k for k, f in capas.items() if f.get_active())
-            i = self.alm.apuntar(nombre.get_text().strip(), elegidas(), est, caja, int(det.get_value()))
-            self._llenar_guardados()
-            self._bajar(next(m for m in self.alm.mapas() if m["id"] == i))
-        d.connect("response", responde)
-        d.present(self)
+        nombre.setFocus()
+        if d.exec() != QDialog.DialogCode.Accepted:
+            return
+        est = e.clave if capas[e.clave].isChecked() else next(k for k, w in capas.items() if w.isChecked())
+        i = self.alm.apuntar(nombre.text().strip(), elegidas(), est, caja, det.value())
+        self._llenar_guardados()
+        self._bajar(next(m for m in self.alm.mapas() if m["id"] == i))
 
     def _renovar(self, m):
         self._bajar(m, renovar=bool(m["completo"]))
@@ -511,7 +705,7 @@ class Ventana(Adw.ApplicationWindow):
             except Exception as x:
                 print("descarga", x)
                 r = -1
-            GLib.idle_add(fin, r)
+            self.puente.luego(fin, r)
 
         def fin(r):
             self._ocupada(False)
@@ -523,35 +717,22 @@ class Ventana(Adw.ApplicationWindow):
     def _borrar(self, m):
         if self.cancelar:
             return self.aviso("Espera a que acabe lo que está en marcha")
-        d = Adw.AlertDialog(heading=f"¿Borrar «{m['nombre']}»?", body="Se quita del disco. Para volver a tenerlo hará falta conexión.")
-        d.add_response("no", "Cancelar")
-        d.add_response("si", "Borrar")
-        d.set_response_appearance("si", Adw.ResponseAppearance.DESTRUCTIVE)
-
-        def responde(_, r):
-            if r == "si":
-                self.alm.borrar(m["id"])
-                self.mapa.texturas.clear()
-                self._llenar_guardados()
-        d.connect("response", responde)
-        d.present(self)
-
-
-class App(Adw.Application):
-    def __init__(self):
-        super().__init__(application_id=APP_ID)
-
-    def do_startup(self):
-        Adw.Application.do_startup(self)
-        css = Gtk.CssProvider()
-        css.load_from_string(".estado { padding: 3px 8px; border-radius: 6px; }")
-        Gtk.StyleContext.add_provider_for_display(Gdk.Display.get_default(), css, 600)
-
-    def do_activate(self):
-        v = self.get_active_window() or Ventana(self)
-        v.present()
+        q = QMessageBox(QMessageBox.Icon.Question, f"¿Borrar «{m['nombre']}»?",
+                        "Se quita del disco. Para volver a tenerlo hará falta conexión.", parent=self)
+        si = q.addButton("Borrar", QMessageBox.ButtonRole.DestructiveRole)
+        q.addButton("Cancelar", QMessageBox.ButtonRole.RejectRole)
+        q.exec()
+        if q.clickedButton() is si:
+            self.alm.borrar(m["id"])
+            self.mapa.texturas.clear()
+            self._llenar_guardados()
 
 
 def main():
-    GLib.set_prgname(APP_ID)
-    return App().run(sys.argv)
+    app = QApplication(sys.argv)
+    app.setApplicationName("Mapas IGN")
+    app.setDesktopFileName(APP_ID)
+    app.setWindowIcon(QIcon.fromTheme(APP_ID))
+    v = Ventana()
+    v.show()
+    return app.exec()
